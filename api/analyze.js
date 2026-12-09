@@ -14,46 +14,41 @@
 // Variáveis de ambiente necessárias no Vercel:
 //   ANTHROPIC_API_KEY       — a chave nova da Anthropic (nunca a que vazou)
 //   DAILY_TOKEN_LIMIT       — teto de tokens por dia (ex: 500000). Opcional; padrão 500000.
-//   ANTHROPIC_MODEL         — modelo a usar. Opcional; padrão claude-sonnet-4-5 (ver abaixo)
+//   ANTHROPIC_MODEL         — modelo a usar. Opcional; padrão claude-sonnet-5-5 (ver abaixo)
 // =============================================================================
 
 import { readFileSync } from "fs";
 import { join } from "path";
 import { autorizar } from "./_auth.js";
 
-// Lê o arquivo de conhecimento do Fly (fly-knowledge.md) uma vez e guarda em cache.
-// Editar esse .md muda como a IA classifica, sem tocar no código do dashboard.
-let _flyKnowledgeCache = null;
-function getFlyKnowledge() {
-  if (_flyKnowledgeCache !== null) return _flyKnowledgeCache;
+// ── Conhecimento por sistema (api/conhecimento/<sistema>.md) ─────────────────
+// Cada sistema tem um arquivo com o "manual" da IA: contexto, regras de
+// classificação, grupos, subtipos e formato da resposta. O texto vai como
+// instrução de sistema, com cache, em toda análise daquele sistema.
+// Editar o .md muda como a IA classifica, sem tocar no código.
+const PASTA_CONHECIMENTO = join(process.cwd(), "api", "conhecimento");
+const _conhecimentoCache = new Map();
 
-  // Tenta vários caminhos possíveis — o Vercel pode posicionar o arquivo de
-  // formas diferentes dependendo da configuração do build.
-  const candidatos = [
-    join(process.cwd(), "api", "fly-knowledge.md"),
-    join(process.cwd(), "fly-knowledge.md"),
-    new URL("./fly-knowledge.md", import.meta.url).pathname,
-  ];
+function nomeSistemaValido(sistema) {
+  const nome = String(sistema || "").toLowerCase().trim();
+  return /^[a-z0-9_-]{1,40}$/.test(nome) ? nome : null;
+}
 
-  for (const caminho of candidatos) {
-    try {
-      const texto = readFileSync(caminho, "utf8")
-        .split("\n")
-        .filter((linha) => !linha.trimStart().startsWith("#")) // tira comentários
-        .join("\n")
-        .trim();
-      if (texto) {
-        _flyKnowledgeCache = texto;
-        return _flyKnowledgeCache;
-      }
-    } catch {
-      // tenta o próximo caminho
-    }
+function getConhecimento(sistema) {
+  const nome = nomeSistemaValido(sistema);
+  if (!nome) return "";
+  if (_conhecimentoCache.has(nome)) return _conhecimentoCache.get(nome);
+
+  let texto = "";
+  try {
+    texto = readFileSync(join(PASTA_CONHECIMENTO, `${nome}.md`), "utf8")
+      .replace(/<!--[\s\S]*?-->/g, "") // tira as notas para quem edita
+      .trim();
+  } catch {
+    console.warn(`api/conhecimento/${nome}.md não encontrado — seguindo sem conhecimento do sistema.`);
   }
-
-  console.warn("fly-knowledge.md não encontrado — seguindo sem conhecimento extra.");
-  _flyKnowledgeCache = "";
-  return _flyKnowledgeCache;
+  _conhecimentoCache.set(nome, texto);
+  return texto;
 }
 
 // Contador de tokens em memória. Reinicia quando a função "esfria" (cold start),
@@ -68,12 +63,11 @@ let tokenState = {
 const DEFAULT_DAILY_LIMIT = 500_000;
 
 // Modelo padrão. Pode ser trocado pela variável ANTHROPIC_MODEL no Vercel.
-// Opções comuns (verifique quais sua chave corporativa tem acesso):
-//   claude-sonnet-4-5-20250929  — equilíbrio custo/qualidade (padrão, recomendado)
-//   claude-haiku-4-5-20251001   — mais barato e rápido, para economizar tokens
-//   claude-sonnet-4-6           — versão mais recente do Sonnet
-// Modelos e disponibilidade mudam; confirme no console.anthropic.com da empresa.
-const DEFAULT_MODEL = "claude-sonnet-4-5-20250929";
+// Opções (confirme no Console da empresa quais a chave tem acesso):
+//   claude-sonnet-5-5  — equilíbrio custo/qualidade (padrão, recomendado)
+//   claude-haiku-4-5-20251001 — mais barato e rápido, análise menos detalhada
+//   claude-opus-5-5    — mais caro, para categorias muito difíceis
+const DEFAULT_MODEL = "claude-sonnet-5-5";
 
 function hojeISO() {
   return new Date().toISOString().slice(0, 10); // "AAAA-MM-DD"
@@ -120,23 +114,24 @@ export default async function handler(req, res) {
     try { body = JSON.parse(body); } catch { body = {}; }
   }
   // Campos do corpo:
-  //   prompt      — o prompt da análise
+  //   prompt      — a tarefa: a categoria e os chamados a analisar
   //   maxTokens   — limite de saída (opcional)
-  //   injectFly   — se true, injeta o conhecimento do fly-knowledge.md no início
+  //   sistema     — "fly", "valoriza"...: qual arquivo de api/conhecimento usar
+  //   injectFly   — nome antigo de sistema="fly" (compatibilidade)
   const { prompt, maxTokens, injectFly } = body || {};
+  const sistema = body?.sistema || (injectFly ? "fly" : null);
 
   if (!prompt || typeof prompt !== "string") {
     return res.status(400).json({ error: "Campo 'prompt' é obrigatório." });
   }
 
-  // Monta o prompt final. Se for análise do Fly, injeta o conhecimento do .md.
-  let promptFinal = prompt;
-  if (injectFly) {
-    const conhecimento = getFlyKnowledge();
-    if (conhecimento) {
-      promptFinal = `${conhecimento}\n\n---\n\n${prompt}`;
-    }
-  }
+  // O conhecimento do sistema vai como instrução de sistema, marcado para cache:
+  // ele é igual em todas as chamadas, então a partir da segunda (dentro de
+  // alguns minutos) é cobrado a uma fração do preço normal.
+  const conhecimento = getConhecimento(sistema);
+  const system = conhecimento
+    ? [{ type: "text", text: conhecimento, cache_control: { type: "ephemeral" } }]
+    : undefined;
 
   try {
     const anthropicRes = await fetch("https://api.anthropic.com/v1/messages", {
@@ -149,7 +144,8 @@ export default async function handler(req, res) {
       body: JSON.stringify({
         model,
         max_tokens: maxTokens || 4096,
-        messages: [{ role: "user", content: promptFinal }],
+        ...(system ? { system } : {}),
+        messages: [{ role: "user", content: prompt }],
       }),
     });
 
@@ -164,7 +160,10 @@ export default async function handler(req, res) {
     // Contabiliza os tokens realmente usados (vêm na resposta da API)
     const inputTokens  = data?.usage?.input_tokens  || 0;
     const outputTokens = data?.usage?.output_tokens || 0;
-    tokenState.usados += inputTokens + outputTokens;
+    const cacheEscrita = data?.usage?.cache_creation_input_tokens || 0;
+    const cacheLeitura = data?.usage?.cache_read_input_tokens     || 0;
+    // Conta tudo no limite diário (o cache só barateia, não some do total)
+    tokenState.usados += inputTokens + outputTokens + cacheEscrita + cacheLeitura;
 
     // Texto da resposta (a Claude devolve em blocos de conteúdo)
     const text = (data?.content || [])
@@ -175,8 +174,11 @@ export default async function handler(req, res) {
     return res.status(200).json({
       text,
       uso: {
+        sistema: nomeSistemaValido(sistema),
         inputTokens,
         outputTokens,
+        cacheEscrita,
+        cacheLeitura,
         usadosHoje:   tokenState.usados,
         limiteDiario: dailyLimit,
         restante:     Math.max(0, dailyLimit - tokenState.usados),
