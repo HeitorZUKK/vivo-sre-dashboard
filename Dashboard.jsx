@@ -385,6 +385,15 @@ async function fetchSheetData(mode) {
 // Endpoint da Serverless Function que faz a chamada à IA com segurança.
 // A chave da API vive no servidor (Vercel), nunca no navegador.
 const ANALYZE_ENDPOINT      = "/api/analyze";
+
+// Qual arquivo de api/conhecimento/ a IA recebe para cada sistema do site.
+// Sistema sem arquivo (null) é analisado só com o prompt da tarefa.
+const SISTEMA_CONHECIMENTO = {
+  Fly:      "fly",
+  Valoriza: "valoriza",
+  Atlas:    null,
+};
+const conhecimentoDe = (mode) => SISTEMA_CONHECIMENTO[mode] ?? null;
 const SAVE_ANALYSIS_ENDPOINT = "/api/save-analysis"; // publica a análise compartilhada
 const GET_ANALYSIS_ENDPOINT  = "/api/get-analysis";  // lê a análise compartilhada
 
@@ -402,18 +411,19 @@ export function getUltimoUsoTokens() { return ultimoUsoTokens; }
  * @param {string} _unusedKey  - ignorado (compatibilidade)
  * @param {number} maxTokens
  */
-async function callGemini(promptText, _unusedKey, maxTokens = 4096, injectFly = false) {
+async function callGemini(promptText, _unusedKey, maxTokens = 4096, sistema = null) {
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    // Timeout de 60s por tentativa — evita requisição pendurada indefinidamente
+    // Timeout de 120s por tentativa (a análise com o conhecimento completo e
+    // até 40 chamados pode levar mais de um minuto) — evita requisição pendurada
     const controller = new AbortController();
-    const timeoutId  = setTimeout(() => controller.abort(), 60_000);
+    const timeoutId  = setTimeout(() => controller.abort(), 120_000);
 
     let response;
     try {
       response = await fetch(ANALYZE_ENDPOINT, {
         method:  "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body:    JSON.stringify({ prompt: promptText, maxTokens, injectFly }),
+        body:    JSON.stringify({ prompt: promptText, maxTokens, sistema }),
         signal:  controller.signal,
       });
     } catch (err) {
@@ -630,7 +640,7 @@ function normalizeAnalysisResult(result, categoryName) {
  * @param {string} geminiKey
  */
 async function callGeminiForAnalysis(mode, system, categories, geminiKey) {
-  return callGemini(buildAnalysisPrompt(mode, system, categories), geminiKey);
+  return callGemini(buildAnalysisPrompt(mode, system, categories), geminiKey, 4096, conhecimentoDe(mode));
 }
 
 /**
@@ -640,10 +650,9 @@ async function callGeminiForAnalysis(mode, system, categories, geminiKey) {
 async function callGeminiForSubgroups(mode, categoryName, tickets, geminiKey) {
   const ticketList = ticketsForSubgrouping(tickets);
   if (ticketList.length === 0) return null;
-  // Injeta o conhecimento do Fly (do servidor) quando não é Valoriza
-  const injectFly = mode !== "Valoriza";
+  // O servidor junta o conhecimento do sistema (api/conhecimento/<sistema>.md).
   // Usa 8192 tokens — a resposta tem vários subtipos + listas de IDs e é maior
-  const result = await callGemini(buildSubgroupPrompt(mode, categoryName, ticketList), geminiKey, 8192, injectFly);
+  const result = await callGemini(buildSubgroupPrompt(mode, categoryName, ticketList), geminiKey, 8192, conhecimentoDe(mode));
   console.log(`[SUBGRUPOS] "${categoryName}" — resposta bruta:`, result);
 
   // Extrai o array de subcategorias, tolerando formatos diferentes
@@ -736,24 +745,52 @@ function sampleTickets(tickets, max = 5) {
  * todos — respostas muito grandes truncavam ou faziam a requisição travar.
  * Prioriza sempre incluir o começo (mais recentes) e distribui o resto.
  */
-function ticketsForSubgrouping(tickets, maxTickets = 25, maxCharsEach = 160) {
-  if (tickets.length <= maxTickets) {
-    return tickets.map((t) => ({
-      id:    t.id.replace("#", ""),
-      texto: t.description.trim().substring(0, maxCharsEach),
-    }));
+function ticketsForSubgrouping(tickets, maxTickets = 40, maxCharsEach = 900) {
+  // A planilha tem uma linha por COMENTÁRIO. A IA precisa ver cada CHAMADO
+  // inteiro: o que foi pedido (título/pedido) e o que o suporte fez
+  // (comentários, do mais recente para o mais antigo).
+  const porId = new Map();
+  for (const t of tickets) {
+    const id = String(t.id).replace("#", "").trim();
+    if (!porId.has(id)) porId.set(id, []);
+    porId.get(id).push(t);
   }
-  // Amostragem distribuída: pega maxTickets espalhados ao longo do conjunto
-  const step = tickets.length / maxTickets;
-  const sampled = [];
-  for (let i = 0; i < maxTickets; i++) {
-    const t = tickets[Math.floor(i * step)];
-    sampled.push({
-      id:    t.id.replace("#", ""),
-      texto: t.description.trim().substring(0, maxCharsEach),
-    });
+
+  const chamados = [...porId.entries()].map(([id, linhas]) => {
+    linhas.sort((a, b) => b.date - a.date);
+    const primeira = linhas.find((l) => l.titulo || l.pedido) || linhas[0];
+    const cortar = (txt, n) => {
+      const limpo = String(txt || "").replace(/\s+/g, " ").trim();
+      return limpo.length > n ? `${limpo.substring(0, n)}…` : limpo;
+    };
+    // Comentários até o limite de caracteres do chamado; o mais recente
+    // (normalmente o de encerramento) sempre entra.
+    const comentarios = [];
+    let usados = 0;
+    for (const l of linhas) {
+      const txt = cortar(l.description, maxCharsEach);
+      if (!txt || comentarios.includes(txt)) continue;
+      if (comentarios.length > 0 && usados + txt.length > maxCharsEach) break;
+      comentarios.push(txt);
+      usados += txt.length;
+    }
+    return {
+      id,
+      data:   linhas[0].date,
+      titulo: cortar(primeira.titulo, 200),
+      pedido: cortar(primeira.pedido, 400),
+      comentarios,
+    };
+  });
+
+  // Muitos chamados: pega uma amostra espalhada no tempo, para caber no limite
+  chamados.sort((a, b) => b.data - a.data);
+  let escolhidos = chamados;
+  if (chamados.length > maxTickets) {
+    const step = chamados.length / maxTickets;
+    escolhidos = Array.from({ length: maxTickets }, (_, i) => chamados[Math.floor(i * step)]);
   }
-  return sampled;
+  return escolhidos.map(({ data, ...resto }) => resto);
 }
 
 /**
@@ -761,50 +798,22 @@ function ticketsForSubgrouping(tickets, maxTickets = 25, maxCharsEach = 160) {
  * A IA agrupa os chamados de uma categoria em subtipos e, para CADA subtipo,
  * fornece causa raiz e sugestão de automação — no estilo da planilha de referência.
  */
-// NOTA: o conhecimento do Fly (subcategorias canônicas + princípios) agora vive no
-// servidor, no arquivo api/fly-knowledge.md, e é injetado pela Serverless Function
-// quando injectFly=true. Editar aquele .md muda a classificação sem tocar aqui.
+// NOTA: o conhecimento de cada sistema vive no servidor, em api/conhecimento/
+// (fly.md, valoriza.md). Editar aquele .md muda a classificação sem tocar aqui.
 
 function buildSubgroupPrompt(mode, categoryName, ticketList) {
-  const contexto = mode === "Valoriza"
-    ? `Você é um especialista em operações do programa Vivo Valoriza (benefícios do App Vivo).
-As sugestões devem focar em: melhoria de comunicação, FAQ, ajuste no fluxo do app, ou processo de triagem. Não use linguagem de infraestrutura técnica.`
-    : `Você é um Engenheiro de Confiabilidade de Sistemas (SRE) do ecossistema Vivo Fly.
-O Fly gerencia sites da Vivo: SOI (gestão de candidatos), SCI/FCU (fase contratual), Camunda BPM (workflow/stages), banco (tabelas sharing_outdoor_collo/bts, candidato, empresa).
-Padrões conhecidos: erro de altitude (campo com letras), município/distrito ausente no Science, [object Object] (caractere especial <br>), mapa não carrega (coordenadas positivas/com vírgula), Feign NULL (campo fcu preenchido ao disparar SCI), unique query result (empresa duplicada no VivoGo), subprocesso em andamento (múltiplas modalidades na SOI), botão não aparece (grupo Camunda ≠ grupo do usuário).
-As sugestões devem ser técnicas e acionáveis (automação, validação, regra de negócio).
-As subcategorias canônicas e princípios de classificação foram fornecidos acima.`;
+  // As regras de classificação, os grupos, os subtipos canônicos e o formato da
+  // resposta estão no arquivo de conhecimento do sistema (api/conhecimento/),
+  // que o servidor envia como instrução de sistema.
+  const entrada = { sistema: mode, categoria: categoryName, chamados: ticketList };
+  const semConhecimento = !conhecimentoDe(mode);
+  return `Analise os chamados abaixo seguindo as suas instruções: agrupe-os em subtipos por causa, com grupo, causa raiz, sugestão de automação, prioridade e os ids de cada subtipo.
+${semConhecimento ? `
+Formato: responda apenas com JSON {"subcategorias":[{"nome":"","grupo":"","motivo":"","sugestao":"","prioridade":"Alta|Média|Baixa","ids":[""]}]}. Use somente os ids recebidos; cada id em exatamente um subtipo.
+` : ""}
+São ${ticketList.length} chamados. Todos os ids precisam aparecer em exatamente um subtipo.
 
-  return `${contexto}
-
-Abaixo estão os chamados reais da categoria "${categoryName}". Sua tarefa é:
-1. AGRUPAR os chamados em SUBTIPOS específicos e técnicos (com base no que cada um descreve)
-2. Para CADA subtipo, fornecer a análise completa: causa raiz e sugestão de automação
-
-REGRAS:
-- Crie de 2 a 8 subtipos, cada um representando um problema distinto dentro da categoria
-- Prefira os nomes das SUBCATEGORIAS CANÔNICAS acima quando o caso encaixar; crie um nome novo só se nenhum servir
-- Siga os PRINCÍPIOS DE CLASSIFICAÇÃO: separe por causa (não por ação), um caso por subtipo, evite "Outros"
-- Um chamado pertence a exatamente UM subtipo; liste os IDs de cada um
-- CRÍTICO: use EXATAMENTE os valores de "id" fornecidos na lista abaixo, sem alterar, renumerar ou inventar. Copie o id exatamente como aparece.
-- Chamados que realmente não se encaixam vão em "Outros / Diversos"
-
-CHAMADOS (id + texto):
-${JSON.stringify(ticketList, null, 2)}
-
-RETORNE APENAS JSON PURO, SEM MARKDOWN, NESTE FORMATO EXATO:
-{
-  "subcategorias": [
-    {
-      "nome": "Nome do subtipo",
-      "motivo": "Causa raiz técnica detalhada (1-2 frases)",
-      "sugestao": "Sugestão de automação ou correção concreta (1-2 frases)",
-      "prioridade": "Alta",
-      "ids": ["6962", "6963"]
-    }
-  ]
-}
-A "prioridade" deve ser exatamente "Alta", "Média" ou "Baixa" (Alta = muitos chamados ou bloqueia fluxo; Baixa = pontual).`;
+${JSON.stringify(entrada, null, 2)}`;
 }
 
 // Últimos 6 meses terminando no mês de `ref` (o chamado mais recente da planilha
